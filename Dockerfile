@@ -46,6 +46,28 @@ RUN i686-w64-mingw32-g++ -c sapi4.cpp -I. -o sapi4.o ${CXXFLAGS} \
 RUN cabextract -d spch /engines/spchapi.exe && cabextract -d truvoice /engines/tv_enua.exe \
  && if [ -f /engines/msttsl.exe ]; then cabextract -d mstts /engines/msttsl.exe; else mkdir -p mstts; fi
 
+# ---------- stage 1b: DECtalk, built natively for Linux ----------
+# Community-maintained DECtalk 4.x source (github.com/dectalk/dectalk, branch
+# develop), pinned. Native x86_64 binary — Wine is not involved. Only the US
+# English engine and the `say` CLI are kept.
+FROM debian:bookworm AS dectalk
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+      build-essential autoconf automake libtool pkg-config git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ARG DECTALK_REF=986ea12ec8dac85881394d7bd7daf1f1d5098b9a
+RUN git clone -q https://github.com/dectalk/dectalk.git /dectalk \
+ && git -C /dectalk checkout -q ${DECTALK_REF}
+WORKDIR /dectalk/src
+# pkg-config is required: without it autogen leaves PKG_CHECK_MODULES unexpanded
+# and ./configure dies with a shell syntax error.
+RUN ./autogen.sh >/dev/null && ./configure >/dev/null && make -j"$(nproc)" >/dev/null
+RUN mkdir -p /out/lib /out/dic \
+ && cp /dectalk/dist/say /dectalk/dist/DECtalk.conf /out/ \
+ && cp /dectalk/dist/lib/libtts.so /dectalk/dist/lib/libtts_us.so /out/lib/ \
+ && cp /dectalk/dist/dic/dtalk_us.dic /out/dic/ \
+ && /out/say -fo /tmp/gate.wav -a "DECtalk build check." \
+ && test "$(stat -c %s /tmp/gate.wav)" -gt 10000
+
 # ---------- stage 2: runtime ----------
 FROM debian:bookworm
 
@@ -55,6 +77,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     WINEDEBUG=-all \
     DISPLAY=:99 \
     SAPI4_APPDIR=/opt/sapi4/bin \
+    DECTALK_BIN=/opt/dectalk/say \
     PYTHONUNBUFFERED=1
 
 RUN dpkg --add-architecture i386 \
@@ -74,6 +97,10 @@ COPY --from=builder /build/sapi4.dll /build/sapi4out.exe /build/sapi4limits.exe 
 COPY --from=builder /build/spch/ /opt/sapi4/install/spch/
 COPY --from=builder /build/truvoice/ /opt/sapi4/install/truvoice/
 COPY --from=builder /build/mstts/ /opt/sapi4/install/mstts/
+COPY --from=dectalk /out/ /opt/dectalk/
+# Hard gate: the runtime image must actually speak with DECtalk, not just contain it.
+RUN /opt/dectalk/say -fo /tmp/dt.wav -pre "[:nb]" -a "Runtime check." \
+ && test "$(stat -c %s /tmp/dt.wav)" -gt 10000 && rm -f /tmp/dt.wav
 COPY build_prefix.sh /opt/sapi4/
 RUN chmod +x /opt/sapi4/build_prefix.sh && /opt/sapi4/build_prefix.sh
 

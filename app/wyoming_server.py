@@ -24,6 +24,7 @@ import server as sapi  # reuse the synth/voice layer
 
 _LOG = logging.getLogger("wyoming_sapi4")
 ATTRIB = Attribution(name="Microsoft SAPI 4 / L&H TruVoice", url="https://tetyys.com/SAPI4/")
+DT_ATTRIB = Attribution(name="DECtalk", url="https://github.com/dectalk/dectalk")
 
 
 def build_info() -> Info:
@@ -40,11 +41,24 @@ def build_info() -> Info:
                 languages=["en-US"],
             )
         )
+    for name in sapi.dectalk_voice_names():
+        lim = sapi.DECTALK_LIMITS
+        voices.append(
+            TtsVoice(
+                name=name,
+                description=f"{name} (pitch {lim['minPitch']}-{lim['maxPitch']} Hz, "
+                            f"speed {lim['minSpeed']}-{lim['maxSpeed']} wpm)",
+                attribution=DT_ATTRIB,
+                installed=True,
+                version=None,
+                languages=["en-US"],
+            )
+        )
     return Info(
         tts=[
             TtsProgram(
                 name="sapi4",
-                description="Microsoft SAPI 4.0 TTS (TruVoice) under Wine",
+                description="Microsoft SAPI 4.0 TTS (TruVoice) under Wine, plus DECtalk",
                 attribution=ATTRIB,
                 installed=True,
                 version="1.0.0",
@@ -94,7 +108,7 @@ class SAPI4EventHandler(AsyncEventHandler):
                 except ValueError:
                     _LOG.warning("bad pitch/speed spec %r, ignoring", spec)
                     pitch = speed = None
-            if requested in sapi.VOICES:
+            if sapi.is_native(requested):
                 voice_name = requested
             else:
                 voice_name, a_pitch, a_speed = sapi.OPENAI_ALIASES.get(
@@ -105,7 +119,7 @@ class SAPI4EventHandler(AsyncEventHandler):
                     pitch = a_pitch
                 if speed is None:
                     speed = a_speed
-        if voice_name not in sapi.VOICES:
+        if not sapi.is_native(voice_name):
             voice_name = next(iter(sapi.VOICES), "")
             pitch = speed = None
 

@@ -10,6 +10,7 @@ Surfaces:
   GET  /healthz                 health probe
   Wyoming protocol runs on TCP 10200 (wyoming_server.py, same container).
   Optional: Qwen3-TTS voices, proxied from QWEN_TTS_URL (see README). Off unless configured.
+  DECtalk 4.x voices (Perfect Paul & co.) run natively, no Wine; see dectalk_synth().
 """
 import asyncio
 import json
@@ -17,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -53,6 +55,16 @@ OPENAI_ALIASES: Dict[str, tuple] = {
     "mike": ("Mike", None, None),
     "whisper": ("Female Whisper", None, None),
     "robot": ("RoboSoft Three", None, None),
+    "dectalk": ("Perfect Paul (DECtalk)", None, None),
+    "paul": ("Perfect Paul (DECtalk)", None, None),
+    "betty": ("Beautiful Betty (DECtalk)", None, None),
+    "harry": ("Huge Harry (DECtalk)", None, None),
+    "frank": ("Frail Frank (DECtalk)", None, None),
+    "dennis": ("Doctor Dennis (DECtalk)", None, None),
+    "kit": ("Kit the Kid (DECtalk)", None, None),
+    "ursula": ("Uppity Ursula (DECtalk)", None, None),
+    "rita": ("Rough Rita (DECtalk)", None, None),
+    "wendy": ("Whispering Wendy (DECtalk)", None, None),
 }
 
 VOICES: Dict[str, dict] = {}
@@ -75,7 +87,29 @@ QWEN_MIME = {"wav": "audio/wav", "mp3": "audio/mpeg", "opus": "audio/ogg",
 # A GPU-backed server: one request at a time unless told otherwise.
 _qsem = asyncio.Semaphore(int(os.environ.get("QWEN_TTS_CONCURRENCY", "1")))
 
-app = FastAPI(title="sapi4-tts", version="1.0.0")
+# --- DECtalk (native Linux build of the DECtalk 4.x source, no Wine) --------
+# Voice name -> DECtalk speaker letter for the inline [:nX] command. Val ([:nv])
+# is omitted on purpose: this build renders it byte-identical to Paul.
+DECTALK_BIN = os.environ.get("DECTALK_BIN", "/opt/dectalk/say")
+DECTALK_ENABLED = os.environ.get("ENABLE_DECTALK", "1") != "0" and os.path.isfile(DECTALK_BIN)
+DECTALK_SPEAKERS: Dict[str, str] = {
+    "Perfect Paul (DECtalk)": "p",
+    "Beautiful Betty (DECtalk)": "b",
+    "Huge Harry (DECtalk)": "h",
+    "Frail Frank (DECtalk)": "f",
+    "Doctor Dennis (DECtalk)": "d",
+    "Kit the Kid (DECtalk)": "k",
+    "Uppity Ursula (DECtalk)": "u",
+    "Rough Rita (DECtalk)": "r",
+    "Whispering Wendy (DECtalk)": "w",
+}
+# pitch = average pitch in Hz ([:dv ap N]); None leaves the voice's own pitch.
+# speed = words per minute ([:ra]); 180 is DECtalk's default.
+DECTALK_LIMITS = {"defPitch": None, "minPitch": 50, "maxPitch": 350,
+                  "defSpeed": 180, "minSpeed": 75, "maxSpeed": 600}
+_dsem = asyncio.Semaphore(int(os.environ.get("DECTALK_CONCURRENCY", "4")))
+
+app = FastAPI(title="sapi4-tts", version="1.1.0")
 
 
 def _wine_env() -> dict:
@@ -133,7 +167,58 @@ def load_voices() -> Dict[str, dict]:
     return voices
 
 
+def is_dectalk(voice: str) -> bool:
+    return DECTALK_ENABLED and voice in DECTALK_SPEAKERS and voice not in VOICES
+
+
+def is_native(voice: str) -> bool:
+    """A voice this container renders itself (SAPI4 or DECtalk)."""
+    return voice in VOICES or is_dectalk(voice)
+
+
+def dectalk_voice_names() -> list:
+    return [n for n in DECTALK_SPEAKERS if is_dectalk(n)]
+
+
+def voice_limits(voice: str) -> dict:
+    return DECTALK_LIMITS if is_dectalk(voice) else VOICES[voice]
+
+
+def dectalk_synth(text: str, voice: str, pitch: Optional[int], speed: Optional[int]) -> bytes:
+    lim = DECTALK_LIMITS
+    speed = lim["defSpeed"] if speed is None else int(speed)
+    if pitch is not None:
+        pitch = int(pitch)
+        if not (lim["minPitch"] <= pitch <= lim["maxPitch"]):
+            raise HTTPException(400, f"pitch must be {lim['minPitch']}-{lim['maxPitch']}")
+    if not (lim["minSpeed"] <= speed <= lim["maxSpeed"]):
+        raise HTTPException(400, f"speed must be {lim['minSpeed']}-{lim['maxSpeed']}")
+    if not text.strip():
+        raise HTTPException(400, "text is required")
+    if len(text) > 4095:
+        raise HTTPException(400, "text too long (max 4095)")
+    # Voice and pitch go in -pre so they are applied before the text. Inline
+    # DECtalk commands in the text itself ([:phoneme on], [:dv ...]) still work.
+    prefix = f"[:n{DECTALK_SPEAKERS[voice]}]"
+    if pitch is not None:
+        prefix += f"[:dv ap {pitch}]"
+    with tempfile.TemporaryDirectory(prefix="dectalk-") as tmp:
+        out = Path(tmp) / "out.wav"
+        try:
+            proc = subprocess.run(
+                [DECTALK_BIN, "-fo", str(out), "-r", str(speed), "-pre", prefix, "-a", text],
+                cwd=tmp, capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired as e:
+            raise HTTPException(504, "DECtalk timed out") from e
+        if proc.returncode != 0 or not out.exists() or out.stat().st_size <= 44:
+            err = proc.stderr.decode("utf-8", "replace")[:300]
+            raise HTTPException(500, f"DECtalk produced no audio (exit {proc.returncode}): {err}")
+        return out.read_bytes()
+
+
 def synth(text: str, voice: str, pitch: Optional[int], speed: Optional[int]) -> bytes:
+    if is_dectalk(voice):
+        return dectalk_synth(text, voice, pitch, speed)
     if voice not in VOICES:
         raise HTTPException(400, f"Unknown voice {voice!r}")
     v = VOICES[voice]
@@ -176,7 +261,7 @@ def synth(text: str, voice: str, pitch: Optional[int], speed: Optional[int]) -> 
 
 
 async def synth_async(text, voice, pitch, speed) -> bytes:
-    async with _sem:
+    async with (_dsem if is_dectalk(voice) else _sem):
         return await asyncio.to_thread(synth, text, voice, pitch, speed)
 
 
@@ -245,12 +330,15 @@ def startup():
     print(f"[sapi4] {len(VOICES)} voices loaded: {list(VOICES)}", flush=True)
     if QWEN_ENABLED:
         print(f"[qwen] voices enabled: {qwen_voice_names()}", flush=True)
+    print(f"[dectalk] {'enabled: ' + str(dectalk_voice_names()) if DECTALK_ENABLED else 'disabled'}",
+          flush=True)
 
 
 @app.get("/healthz")
 def healthz():
     ok = bool(VOICES)
-    return JSONResponse({"status": "ok" if ok else "degraded", "voices": len(VOICES)},
+    return JSONResponse({"status": "ok" if ok else "degraded", "voices": len(VOICES),
+                         "dectalk": len(dectalk_voice_names())},
                         status_code=200 if ok else 503)
 
 
@@ -265,7 +353,8 @@ def api_voices():
         out.append(item)
     return {"voices": out,
             "bonzi": {"voice": BONZI_VOICE, "pitch": BONZI_PITCH, "speed": BONZI_SPEED},
-            "qwen": [{"name": n} for n in qwen_voice_names()]}
+            "qwen": [{"name": n} for n in qwen_voice_names()],
+            "dectalk": [dict(DECTALK_LIMITS, name=n) for n in dectalk_voice_names()]}
 
 
 @app.get("/api/tts")
@@ -291,9 +380,9 @@ async def legacy_tts(text: str, voice: str = BONZI_VOICE,
 
 @app.get("/SAPI4/VoiceLimitations")
 def legacy_limits(voice: str):
-    if voice not in VOICES:
+    if not is_native(voice):
         raise HTTPException(400, "Invalid voice")
-    return VOICES[voice]
+    return dict(voice_limits(voice), name=voice)
 
 
 class SpeechRequest(BaseModel):
@@ -311,16 +400,16 @@ async def openai_speech(req: SpeechRequest):
     if is_qwen(key):
         data, mime = await qwen_synth_async(req.input, key, req.response_format, req.speed)
         return Response(content=data, media_type=mime)
-    if key in VOICES:
+    if is_native(key):
         voice, pitch, speed = key, None, None
     else:
         voice, pitch, speed = OPENAI_ALIASES.get(
             key.lower(), (BONZI_VOICE, BONZI_PITCH, BONZI_SPEED))
-    if voice not in VOICES:
+    if not is_native(voice):
         voice, pitch, speed = next(iter(VOICES), ""), None, None
-    # OpenAI 'speed' is a multiplier; SAPI4 speed is words-per-minute.
-    if req.speed and req.speed != 1.0 and voice in VOICES:
-        v = VOICES[voice]
+    # OpenAI 'speed' is a multiplier; SAPI4 and DECtalk speed is words-per-minute.
+    if req.speed and req.speed != 1.0 and is_native(voice):
+        v = voice_limits(voice)
         base = speed if speed is not None else v["defSpeed"]
         speed = max(v["minSpeed"], min(v["maxSpeed"], int(base * req.speed)))
     wav = await synth_async(req.input, voice, pitch, speed)
@@ -331,7 +420,9 @@ async def openai_speech(req: SpeechRequest):
 @app.get("/v1/models")
 def models():
     return {"object": "list",
-            "data": [{"id": "sapi4", "object": "model", "owned_by": "sapi4-tts"}]}
+            "data": [{"id": "sapi4", "object": "model", "owned_by": "sapi4-tts"}]
+            + ([{"id": "dectalk", "object": "model", "owned_by": "sapi4-tts"}]
+               if DECTALK_ENABLED else [])}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -361,7 +452,7 @@ INDEX_HTML = """<!doctype html>
  #status{margin-left:6px;font-size:12px}
  input:disabled{background:#c0c0c0;color:#808080}
 </style></head><body><div class="win">
-<h1>Microsoft Sam &amp; friends &mdash; SAPI 4.0</h1>
+<h1>Microsoft Sam &amp; friends &mdash; SAPI 4.0 + DECtalk</h1>
 <div class="row"><label>Select voice:</label><select id="voice"></select></div>
 <div class="row"><label>Pitch:</label>
   <span><input id="pitch" type="number" style="width:90px"> <span class="lim" id="plim"></span></span></div>
@@ -377,7 +468,7 @@ INDEX_HTML = """<!doctype html>
 <audio id="player" controls></audio>
 </div>
 <script>
-let V={},Q={},B=null;
+let V={},Q={},D={},B=null;
 const $=id=>document.getElementById(id);
 function isQ(n){return !!Q[n];}
 async function init(){
@@ -387,6 +478,11 @@ async function init(){
   j.voices.forEach(v=>{V[v.name]=v;const o=document.createElement('option');
     o.value=v.name;o.textContent=v.name;g1.appendChild(o);});
   sel.appendChild(g1);
+  const ds=j.dectalk||[];
+  if(ds.length){const g3=document.createElement('optgroup');g3.label='DECtalk';
+    ds.forEach(v=>{V[v.name]=v;D[v.name]=1;const o=document.createElement('option');
+      o.value=v.name;o.textContent=v.name;g3.appendChild(o);});
+    sel.appendChild(g3);}
   const qs=j.qwen||[];
   if(qs.length){const g2=document.createElement('optgroup');g2.label='Qwen3-TTS';
     qs.forEach(v=>{Q[v.name]=v;const o=document.createElement('option');
@@ -406,15 +502,16 @@ function fill(n){
   if(isQ(n)){setQ(true);return;}
   setQ(false);
   const v=V[n];if(!v)return;
-  $('pitch').value=(v.presetPitch!==undefined)?v.presetPitch:v.defPitch;
+  $('pitch').placeholder=D[n]?'voice default':'';
+  $('pitch').value=(v.presetPitch!==undefined)?v.presetPitch:(v.defPitch??'');
   $('speed').value=(v.presetSpeed!==undefined)?v.presetSpeed:v.defSpeed;
-  $('plim').textContent='('+v.minPitch+'-'+v.maxPitch+')';
+  $('plim').textContent='('+v.minPitch+'-'+v.maxPitch+(D[n]?' Hz, blank = voice default; inline [:commands] work':'')+')';
   $('slim').textContent='('+v.minSpeed+'-'+v.maxSpeed+')';}
 function bonzi(){$('voice').value=B.voice;fill(B.voice);
   $('pitch').value=B.pitch;$('speed').value=B.speed;}
 function url(){const voice=$('voice').value;
   const p=new URLSearchParams({text:$('text').value,voice:voice});
-  if(!isQ(voice)){p.set('pitch',$('pitch').value);p.set('speed',$('speed').value);}
+  if(!isQ(voice)){['pitch','speed'].forEach(k=>{if($(k).value!=='')p.set(k,$(k).value);});}
   return 'api/tts?'+p;}
 async function say(){const s=$('status');s.textContent='generating...';
   try{const r=await fetch(url());
@@ -423,7 +520,8 @@ async function say(){const s=$('status');s.textContent='generating...';
     pl.src=URL.createObjectURL(b);pl.play();s.textContent='';}
   catch(e){s.textContent='error: '+e;}}
 function dl(){const a=document.createElement('a');a.href=url();
-  a.download=(isQ($('voice').value)?'qwen':'sapi4')+'.wav';a.click();}
+  const n=$('voice').value;
+  a.download=(isQ(n)?'qwen':D[n]?'dectalk':'sapi4')+'.wav';a.click();}
 init();
 </script></body></html>
 """

@@ -11,6 +11,7 @@ services:
     environment:
       SAPI4_CONCURRENCY: "2"
       ENABLE_WYOMING: "1"
+      ENABLE_DECTALK: "1"   # 9 native DECtalk voices; "0" hides them
       # Optional: add Qwen3-TTS voices from any OpenAI-compatible TTS server.
       # QWEN_TTS_URL: "http://tts-host.example:8000"
       # QWEN_TTS_VOICES: "voice-a,voice-b"

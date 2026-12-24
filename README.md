@@ -1,7 +1,7 @@
 # sapi4-tts
 
 Microsoft SAPI 4.0 text-to-speech — Microsoft Sam, BonziBUDDY, and 27 other
-1998-era voices — as a native Linux container with a REST API, an
+1998-era voices — plus the 9 classic DECtalk voices (Perfect Paul & co.) as a native Linux container with a REST API, an
 OpenAI-compatible endpoint, Wyoming protocol for Home Assistant, and a web UI.
 
 No Windows machine is needed to build or run it.
@@ -31,6 +31,26 @@ speed **157**. Exposed as the alias `bonzi` and as the web UI's preset button.
 
 Microsoft voices render at 22 kHz; TruVoice at 11 kHz.
 
+## DECtalk voices (9)
+
+Perfect Paul, Beautiful Betty, Huge Harry, Frail Frank, Doctor Dennis, Kit the
+Kid, Uppity Ursula, Rough Rita, Whispering Wendy — each named `<Name> (DECtalk)`,
+e.g. `Perfect Paul (DECtalk)`.
+
+- Built natively for Linux from the community DECtalk 4.x source
+  ([dectalk/dectalk](https://github.com/dectalk/dectalk), pinned commit, cloned at
+  build time). No Wine. US English only. 11 kHz output.
+- **Pitch** is the voice's average pitch in Hz (50–350, DECtalk `[:dv ap N]`).
+  Leave it out to keep the voice's own pitch. **Speed** is words per minute
+  (75–600, default 180).
+- Inline DECtalk commands in the text work, e.g.
+  `[:phoneme on][hxae<300,20>piy<300,25> brr<600,24>th<100>dey<200,22>]`.
+- Val (`[:nv]`) is left out: this build renders it identical to Paul.
+- Set `ENABLE_DECTALK=0` to hide them.
+- They are native voices: web UI (own group), REST, OpenAI, tetyys-style
+  endpoints and **Wyoming/Home Assistant** all list them, including the
+  `|pitch,speed` override.
+
 ## API
 
 ### Plain REST
@@ -52,7 +72,8 @@ curl -X POST http://host:5000/v1/audio/speech \
   -o out.mp3
 ```
 Aliases: `bonzi`/`alloy` → BonziBUDDY preset, `sam`, `mary`, `mike`,
-`whisper`, `robot`. Any exact voice name also works. The OpenAI `speed`
+`whisper`, `robot`, and `dectalk`/`paul`, `betty`, `harry`, `frank`, `dennis`,
+`kit`, `ursula`, `rita`, `wendy`. Any exact voice name also works. The OpenAI `speed`
 multiplier is mapped onto SAPI4's words-per-minute range and clamped.
 
 ### tetyys.com compatibility
@@ -69,7 +90,7 @@ host `<docker-host-ip>`, port `10200`.
 Wyoming is **raw TCP**. Do not point it at a reverse proxy — Caddy/nginx
 vhosts are HTTP(S) only. Use the container host's IP directly.
 
-This creates a `tts.sapi4` entity exposing all 29 voices. It appears anywhere
+This creates a `tts.sapi4` entity exposing all 29 SAPI voices plus the 9 DECtalk voices. It appears anywhere
 HA accepts a TTS engine: `tts.speak`, Assist pipelines, automations, scripts.
 
 ### 2. Speak something
@@ -200,6 +221,10 @@ environment:
 
 ## How it works
 
+0. **DECtalk stage** — compiles the DECtalk source with autotools and keeps
+   only `say`, `libtts*.so`, the US dictionary and `DECtalk.conf` (~2.5 MB).
+   Needs `pkg-config` at build time or `./configure` dies on an unexpanded
+   `PKG_CHECK_MODULES`.
 1. **Build stage** — `mingw-w64` cross-compiles TETYYS's C++ COM shims
    (`sapi4.dll`, `sapi4out.exe`, `sapi4limits.exe`) to 32-bit Windows PE.
    The upstream README requires MSVC on Windows; this does not.
@@ -235,7 +260,7 @@ and you get silence.
 ## Repo layout
 
 ```
-Dockerfile           two-stage: mingw cross-compile -> wine runtime
+Dockerfile           mingw cross-compile + DECtalk build -> wine runtime
 build_prefix.sh      builds the WINEPREFIX at image-build time
 entrypoint.sh        Xvfb -> resident wineserver -> Wyoming + FastAPI
 docker-compose.yml   standalone deploy
@@ -252,5 +277,6 @@ engines/             vendored 1998 installers (proprietary abandonware)
 ## Licence
 
 `sapi4.cpp`, `sapi4.hpp`, `sapi4out.cpp`, `sapi4limits.cpp` are TETYYS's, MIT
-(see LICENSE). The bundled Microsoft and Lernout & Hauspie binaries are
+(see LICENSE). DECtalk is fetched from github.com/dectalk/dectalk at build time
+and is not part of this repo; see that project for its status. The bundled Microsoft and Lernout & Hauspie binaries are
 proprietary abandonware, redistributed here for personal archival use.
