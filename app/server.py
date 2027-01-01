@@ -11,6 +11,10 @@ Surfaces:
   Wyoming protocol runs on TCP 10200 (wyoming_server.py, same container).
   Optional: Qwen3-TTS voices, proxied from QWEN_TTS_URL (see README). Off unless configured.
   DECtalk 4.x voices (Perfect Paul & co.) run natively, no Wine; see dectalk_synth().
+  MacinTalk 2/3/Pro voices (Fred, Zarvox, Victoria & co.): Apple's 68k engines under a
+  68000 interpreter (outspoken-speech's osp_host); see macintalk_synth().
+  Speak & Spell (TMS5100): another voice re-encoded to TMS5100 LPC frames and played
+  through a model of the chip; see tms5100.py and tms_synth().
 """
 import asyncio
 import json
@@ -27,6 +31,8 @@ from typing import Dict, Optional
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
+
+import tms5100
 
 WINEPREFIX = os.environ.get("WINEPREFIX", "/opt/sapi4/wine")
 APPDIR = Path(os.environ.get("SAPI4_APPDIR", "/opt/sapi4/bin"))
@@ -65,6 +71,16 @@ OPENAI_ALIASES: Dict[str, tuple] = {
     "ursula": ("Uppity Ursula (DECtalk)", None, None),
     "rita": ("Rough Rita (DECtalk)", None, None),
     "wendy": ("Whispering Wendy (DECtalk)", None, None),
+    "fred": ("Fred (MacinTalk 3)", None, None),
+    "ralph": ("Ralph (MacinTalk 3)", None, None),
+    "zarvox": ("Zarvox (MacinTalk 3)", None, None),
+    "victoria": ("Victoria (MacinTalk Pro)", None, None),
+    "bruce": ("Bruce (MacinTalk Pro)", None, None),
+    "agnes": ("Agnes (MacinTalk Pro)", None, None),
+    "macintalk": ("Fred (MacinTalk 3)", None, None),
+    "speakandspell": ("Speak & Spell (TMS5100)", None, None),
+    "speak-and-spell": ("Speak & Spell (TMS5100)", None, None),
+    "tms5100": ("Speak & Spell (TMS5100)", None, None),
 }
 
 VOICES: Dict[str, dict] = {}
@@ -108,6 +124,32 @@ DECTALK_SPEAKERS: Dict[str, str] = {
 DECTALK_LIMITS = {"defPitch": None, "minPitch": 50, "maxPitch": 350,
                   "defSpeed": 180, "minSpeed": 75, "maxSpeed": 600}
 _dsem = asyncio.Semaphore(int(os.environ.get("DECTALK_CONCURRENCY", "4")))
+
+# --- MacinTalk 2 / 3 / Pro (Apple's 68k engines under the Musashi interpreter) --
+# osp_host (github.com/tgeczy/outspoken-speech) renders one utterance per
+# process. Engine data is extracted at image build time from Apple's free
+# English Text-to-Speech 1.5 floppies. Display name -> osp voice id, filled at
+# startup from `osp_host --list` (e.g. "Fred (MacinTalk 3)" -> "mtk3:Fred").
+# pitch and speed are osp_host's 0-100 sliders; 50 is the voice as shipped.
+MACINTALK_BIN = os.environ.get("MACINTALK_BIN", "/opt/macintalk/osp_host")
+MACINTALK_DATA = os.environ.get("MACINTALK_DATA", "/opt/macintalk/data")
+MACINTALK_ENABLED = (os.environ.get("ENABLE_MACINTALK", "1") != "0"
+                     and os.path.isfile(MACINTALK_BIN) and os.path.isdir(MACINTALK_DATA))
+MACINTALK_VOICES: Dict[str, str] = {}
+MACINTALK_LIMITS = {"defPitch": 50, "minPitch": 0, "maxPitch": 100,
+                    "defSpeed": 50, "minSpeed": 0, "maxSpeed": 100}
+_msem = asyncio.Semaphore(int(os.environ.get("MACINTALK_CONCURRENCY", "4")))
+
+# --- Speak & Spell (TMS5100) -------------------------------------------------
+# The chip had no text front end, so a source voice renders the text and
+# tms5100.py re-encodes it to TMS5100 LPC frames and plays them through a model
+# of the chip. pitch = percent of the source pitch (100 = unchanged); speed is
+# handed to the source voice.
+TMS_VOICE = "Speak & Spell (TMS5100)"
+TMS_SOURCE = os.environ.get("TMS5100_SOURCE_VOICE", "Bruce (MacinTalk Pro)")
+TMS_ENABLED = os.environ.get("ENABLE_TMS5100", "1") != "0"
+TMS_LIMITS = {"defPitch": 100, "minPitch": 50, "maxPitch": 200,
+              "defSpeed": 40, "minSpeed": 0, "maxSpeed": 100}
 
 app = FastAPI(title="sapi4-tts", version="1.1.0")
 
@@ -171,17 +213,114 @@ def is_dectalk(voice: str) -> bool:
     return DECTALK_ENABLED and voice in DECTALK_SPEAKERS and voice not in VOICES
 
 
+def is_macintalk(voice: str) -> bool:
+    return MACINTALK_ENABLED and voice in MACINTALK_VOICES and voice not in VOICES
+
+
+def tms_source() -> Optional[str]:
+    """The voice the Speak & Spell re-encodes; None if it is unavailable."""
+    if is_macintalk(TMS_SOURCE) or is_dectalk(TMS_SOURCE) or TMS_SOURCE in VOICES:
+        return TMS_SOURCE
+    return None
+
+
+def is_tms(voice: str) -> bool:
+    return TMS_ENABLED and voice == TMS_VOICE and voice not in VOICES and tms_source() is not None
+
+
 def is_native(voice: str) -> bool:
-    """A voice this container renders itself (SAPI4 or DECtalk)."""
-    return voice in VOICES or is_dectalk(voice)
+    """A voice this container renders itself (SAPI4, DECtalk, MacinTalk, TMS5100)."""
+    return voice in VOICES or is_dectalk(voice) or is_macintalk(voice) or is_tms(voice)
 
 
 def dectalk_voice_names() -> list:
     return [n for n in DECTALK_SPEAKERS if is_dectalk(n)]
 
 
+def macintalk_voice_names() -> list:
+    return [n for n in MACINTALK_VOICES if is_macintalk(n)]
+
+
 def voice_limits(voice: str) -> dict:
-    return DECTALK_LIMITS if is_dectalk(voice) else VOICES[voice]
+    if is_dectalk(voice):
+        return DECTALK_LIMITS
+    if is_macintalk(voice):
+        return MACINTALK_LIMITS
+    if is_tms(voice):
+        return TMS_LIMITS
+    return VOICES[voice]
+
+
+def load_macintalk() -> Dict[str, str]:
+    """osp_host --list -> {"Fred (MacinTalk 3)": "mtk3:Fred", ...}."""
+    if not MACINTALK_ENABLED:
+        return {}
+    try:
+        proc = subprocess.run([MACINTALK_BIN, "--list", MACINTALK_DATA],
+                              capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"[macintalk] --list failed: {exc}", flush=True)
+        return {}
+    out = {}
+    for line in proc.stdout.decode("mac-roman", "replace").splitlines():
+        vid, _, label = line.partition("\t")
+        if vid.strip() and label.strip():
+            out[label.strip()] = vid.strip()
+    return out
+
+
+def _check_range(value: Optional[int], lim: dict, key: str, unit: str = "") -> int:
+    lo, hi = lim[f"min{key}"], lim[f"max{key}"]
+    value = lim[f"def{key}"] if value is None else int(value)
+    if not (lo <= value <= hi):
+        raise HTTPException(400, f"{key.lower()} must be {lo}-{hi}{unit}")
+    return value
+
+
+def _check_text(text: str) -> None:
+    if not text.strip():
+        raise HTTPException(400, "text is required")
+    if len(text) > 4095:
+        raise HTTPException(400, "text too long (max 4095)")
+
+
+def macintalk_synth(text: str, voice: str, pitch: Optional[int], speed: Optional[int]) -> bytes:
+    pitch = _check_range(pitch, MACINTALK_LIMITS, "Pitch")
+    speed = _check_range(speed, MACINTALK_LIMITS, "Speed")
+    _check_text(text)
+    with tempfile.TemporaryDirectory(prefix="macintalk-") as tmp:
+        src, out = Path(tmp) / "in.txt", Path(tmp) / "out.wav"
+        # The engines read MacRoman; characters it lacks become '?'.
+        src.write_bytes(text.encode("mac-roman", "replace"))
+        try:
+            proc = subprocess.run(
+                [MACINTALK_BIN, "--render", "--config", MACINTALK_DATA,
+                 "--voice", MACINTALK_VOICES[voice], "--input", str(src), "--output", str(out),
+                 "--rate", str(speed), "--pitch", str(pitch), "--numbers", "words"],
+                cwd=tmp, capture_output=True, timeout=90)
+        except subprocess.TimeoutExpired as e:
+            raise HTTPException(504, "MacinTalk timed out") from e
+        if proc.returncode != 0 or not out.exists() or out.stat().st_size <= 44:
+            err = (proc.stderr or proc.stdout).decode("utf-8", "replace")[:300]
+            raise HTTPException(500, f"MacinTalk produced no audio (exit {proc.returncode}): {err}")
+        return out.read_bytes()
+
+
+def tms_synth(text: str, pitch: Optional[int], speed: Optional[int]) -> bytes:
+    pitch = _check_range(pitch, TMS_LIMITS, "Pitch", "%")
+    speed = _check_range(speed, TMS_LIMITS, "Speed")
+    _check_text(text)
+    src = tms_source()
+    if src is None:
+        raise HTTPException(503, "Speak & Spell source voice unavailable")
+    # Map the 0-100 speed onto the source voice's own speed range.
+    lim = voice_limits(src)
+    src_speed = round(lim["minSpeed"] + (lim["maxSpeed"] - lim["minSpeed"]) * speed / 100)
+    wav = synth(text, src, None, src_speed)
+    try:
+        return tms5100.wav_to_tms5100(wav, pitch_shift=pitch / 100.0)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"TMS5100 encode failed: {e}") from e
 
 
 def dectalk_synth(text: str, voice: str, pitch: Optional[int], speed: Optional[int]) -> bytes:
@@ -219,6 +358,10 @@ def dectalk_synth(text: str, voice: str, pitch: Optional[int], speed: Optional[i
 def synth(text: str, voice: str, pitch: Optional[int], speed: Optional[int]) -> bytes:
     if is_dectalk(voice):
         return dectalk_synth(text, voice, pitch, speed)
+    if is_macintalk(voice):
+        return macintalk_synth(text, voice, pitch, speed)
+    if is_tms(voice):
+        return tms_synth(text, pitch, speed)
     if voice not in VOICES:
         raise HTTPException(400, f"Unknown voice {voice!r}")
     v = VOICES[voice]
@@ -261,7 +404,14 @@ def synth(text: str, voice: str, pitch: Optional[int], speed: Optional[int]) -> 
 
 
 async def synth_async(text, voice, pitch, speed) -> bytes:
-    async with (_dsem if is_dectalk(voice) else _sem):
+    # TMS5100 takes its source voice's semaphore inside synth(); only guard
+    # the directly rendered engines here.
+    if is_tms(voice):
+        src = tms_source()
+        sem = _msem if is_macintalk(src) else _dsem if is_dectalk(src) else _sem
+    else:
+        sem = _dsem if is_dectalk(voice) else _msem if is_macintalk(voice) else _sem
+    async with sem:
         return await asyncio.to_thread(synth, text, voice, pitch, speed)
 
 
@@ -325,9 +475,14 @@ def to_format(wav: bytes, fmt: str) -> tuple:
 
 @app.on_event("startup")
 def startup():
-    global VOICES
+    global VOICES, MACINTALK_VOICES
     VOICES = load_voices()
+    MACINTALK_VOICES = load_macintalk()
     print(f"[sapi4] {len(VOICES)} voices loaded: {list(VOICES)}", flush=True)
+    print(f"[macintalk] {len(MACINTALK_VOICES)} voices" if MACINTALK_ENABLED else "[macintalk] disabled",
+          flush=True)
+    print(f"[tms5100] {'enabled, source ' + str(tms_source()) if is_tms(TMS_VOICE) else 'disabled'}",
+          flush=True)
     if QWEN_ENABLED:
         print(f"[qwen] voices enabled: {qwen_voice_names()}", flush=True)
     print(f"[dectalk] {'enabled: ' + str(dectalk_voice_names()) if DECTALK_ENABLED else 'disabled'}",
@@ -338,7 +493,9 @@ def startup():
 def healthz():
     ok = bool(VOICES)
     return JSONResponse({"status": "ok" if ok else "degraded", "voices": len(VOICES),
-                         "dectalk": len(dectalk_voice_names())},
+                         "dectalk": len(dectalk_voice_names()),
+                         "macintalk": len(macintalk_voice_names()),
+                         "tms5100": int(is_tms(TMS_VOICE))},
                         status_code=200 if ok else 503)
 
 
@@ -354,7 +511,11 @@ def api_voices():
     return {"voices": out,
             "bonzi": {"voice": BONZI_VOICE, "pitch": BONZI_PITCH, "speed": BONZI_SPEED},
             "qwen": [{"name": n} for n in qwen_voice_names()],
-            "dectalk": [dict(DECTALK_LIMITS, name=n) for n in dectalk_voice_names()]}
+            "dectalk": [dict(DECTALK_LIMITS, name=n) for n in dectalk_voice_names()],
+            "macintalk": [dict(MACINTALK_LIMITS, name=n, id=MACINTALK_VOICES[n])
+                          for n in macintalk_voice_names()],
+            "tms5100": ([dict(TMS_LIMITS, name=TMS_VOICE, source=tms_source())]
+                        if is_tms(TMS_VOICE) else [])}
 
 
 @app.get("/api/tts")
@@ -407,7 +568,7 @@ async def openai_speech(req: SpeechRequest):
             key.lower(), (BONZI_VOICE, BONZI_PITCH, BONZI_SPEED))
     if not is_native(voice):
         voice, pitch, speed = next(iter(VOICES), ""), None, None
-    # OpenAI 'speed' is a multiplier; SAPI4 and DECtalk speed is words-per-minute.
+    # OpenAI 'speed' is a multiplier; each engine's speed is its own scale.
     if req.speed and req.speed != 1.0 and is_native(voice):
         v = voice_limits(voice)
         base = speed if speed is not None else v["defSpeed"]
@@ -422,7 +583,11 @@ def models():
     return {"object": "list",
             "data": [{"id": "sapi4", "object": "model", "owned_by": "sapi4-tts"}]
             + ([{"id": "dectalk", "object": "model", "owned_by": "sapi4-tts"}]
-               if DECTALK_ENABLED else [])}
+               if DECTALK_ENABLED else [])
+            + ([{"id": "macintalk", "object": "model", "owned_by": "sapi4-tts"}]
+               if MACINTALK_VOICES else [])
+            + ([{"id": "tms5100", "object": "model", "owned_by": "sapi4-tts"}]
+               if is_tms(TMS_VOICE) else [])}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -452,7 +617,7 @@ INDEX_HTML = """<!doctype html>
  #status{margin-left:6px;font-size:12px}
  input:disabled{background:#c0c0c0;color:#808080}
 </style></head><body><div class="win">
-<h1>Microsoft Sam &amp; friends &mdash; SAPI 4.0 + DECtalk</h1>
+<h1>Microsoft Sam &amp; friends &mdash; SAPI 4.0, DECtalk, MacinTalk, Speak &amp; Spell</h1>
 <div class="row"><label>Select voice:</label><select id="voice"></select></div>
 <div class="row"><label>Pitch:</label>
   <span><input id="pitch" type="number" style="width:90px"> <span class="lim" id="plim"></span></span></div>
@@ -468,7 +633,7 @@ INDEX_HTML = """<!doctype html>
 <audio id="player" controls></audio>
 </div>
 <script>
-let V={},Q={},D={},B=null;
+let V={},Q={},D={},M={},T={},B=null;
 const $=id=>document.getElementById(id);
 function isQ(n){return !!Q[n];}
 async function init(){
@@ -483,6 +648,18 @@ async function init(){
     ds.forEach(v=>{V[v.name]=v;D[v.name]=1;const o=document.createElement('option');
       o.value=v.name;o.textContent=v.name;g3.appendChild(o);});
     sel.appendChild(g3);}
+  const mk=j.macintalk||[];
+  const fam={};mk.forEach(v=>{const f=(v.name.match(/\\((MacinTalk[^)]*)\\)$/)||[,'MacinTalk'])[1];
+    (fam[f]=fam[f]||[]).push(v);});
+  Object.keys(fam).sort().forEach(f=>{const g=document.createElement('optgroup');g.label=f;
+    fam[f].forEach(v=>{V[v.name]=v;M[v.name]=1;const o=document.createElement('option');
+      o.value=v.name;o.textContent=v.name;g.appendChild(o);});
+    sel.appendChild(g);});
+  const ts=j.tms5100||[];
+  if(ts.length){const g4=document.createElement('optgroup');g4.label='TI TMS5100';
+    ts.forEach(v=>{V[v.name]=v;T[v.name]=v;const o=document.createElement('option');
+      o.value=v.name;o.textContent=v.name;g4.appendChild(o);});
+    sel.appendChild(g4);}
   const qs=j.qwen||[];
   if(qs.length){const g2=document.createElement('optgroup');g2.label='Qwen3-TTS';
     qs.forEach(v=>{Q[v.name]=v;const o=document.createElement('option');
@@ -505,7 +682,9 @@ function fill(n){
   $('pitch').placeholder=D[n]?'voice default':'';
   $('pitch').value=(v.presetPitch!==undefined)?v.presetPitch:(v.defPitch??'');
   $('speed').value=(v.presetSpeed!==undefined)?v.presetSpeed:v.defSpeed;
-  $('plim').textContent='('+v.minPitch+'-'+v.maxPitch+(D[n]?' Hz, blank = voice default; inline [:commands] work':'')+')';
+  const ph=D[n]?' Hz, blank = voice default; inline [:commands] work'
+    :M[n]?', 50 = as shipped':T[n]?' % of the source voice ('+T[n].source+')':'';
+  $('plim').textContent='('+v.minPitch+'-'+v.maxPitch+ph+')';
   $('slim').textContent='('+v.minSpeed+'-'+v.maxSpeed+')';}
 function bonzi(){$('voice').value=B.voice;fill(B.voice);
   $('pitch').value=B.pitch;$('speed').value=B.speed;}
@@ -521,7 +700,7 @@ async function say(){const s=$('status');s.textContent='generating...';
   catch(e){s.textContent='error: '+e;}}
 function dl(){const a=document.createElement('a');a.href=url();
   const n=$('voice').value;
-  a.download=(isQ(n)?'qwen':D[n]?'dectalk':'sapi4')+'.wav';a.click();}
+  a.download=(isQ(n)?'qwen':D[n]?'dectalk':M[n]?'macintalk':T[n]?'speak-and-spell':'sapi4')+'.wav';a.click();}
 init();
 </script></body></html>
 """

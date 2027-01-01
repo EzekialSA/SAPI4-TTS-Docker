@@ -68,6 +68,42 @@ RUN mkdir -p /out/lib /out/dic \
  && /out/say -fo /tmp/gate.wav -a "DECtalk build check." \
  && test "$(stat -c %s /tmp/gate.wav)" -gt 10000
 
+# ---------- stage 1c: MacinTalk 2, 3 and Pro (Apple, 1992-1996) ----------
+# The real 68k engines run under the Musashi 68000 interpreter via
+# outspoken-speech's native Linux host (github.com/tgeczy/outspoken-speech, MIT),
+# pinned. The engine data is NOT in this repo: it comes from Apple's free
+# "English Text-to-Speech 1.5" (PlainTalk 1.5) floppies, fetched from the
+# archive.org mirror of Apple's old Software Updates site and checked by sha256.
+# 32 voices: Fred, Ralph, Zarvox, Victoria, Bruce, Agnes and the rest.
+FROM debian:bookworm AS macintalk
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+      build-essential git python3 curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+ARG OUTSPOKEN_REF=43e0d236a28df0cc8c5d097d4c9740b078177858
+RUN git clone -q https://github.com/tgeczy/outspoken-speech.git /osp \
+ && git -C /osp checkout -q ${OUTSPOKEN_REF} \
+ && cd /osp && sh build_linux.sh >/tmp/osp-build.log 2>&1 \
+ && build/linux/osp_selftest
+ARG PLAINTALK_URL=https://archive.org/download/download.info.apple.com.2012.11_202205/download.info.apple.com.2012.11.zip/download.info.apple.com/Apple_Support_Area/Apple_Software_Updates/English-North_American/Macintosh/System/Speech/PlainTalk_1.5
+WORKDIR /plaintalk
+RUN for i in 1 2 3 4 5; do \
+      curl -fsSL --retry 4 -o English_TTS_1.5_${i}of5.smi.bin "${PLAINTALK_URL}/English_TTS_1.5_${i}of5.smi.bin" || exit 1; \
+    done \
+ && printf '%s\n' \
+  "984cc44b811312e6fcf046af6fa596391932987de06049b6de4c75de09c5eb3b  English_TTS_1.5_1of5.smi.bin" \
+  "785c2cfc35571e7dbf4dcb6c3e6457b56055d9ac96ef9ce9e9d9264c3ee4b96c  English_TTS_1.5_2of5.smi.bin" \
+  "7cdb26cc0a9f07320ca1e23a93f43e5e3ccb4d9b327062c3a2a5bbf941643b89  English_TTS_1.5_3of5.smi.bin" \
+  "2c835123b0a443db347abd46be53c7e7d9cc02745d1bb8b25da5d8c1f9163cda  English_TTS_1.5_4of5.smi.bin" \
+  "a8dca896dcac1d316fd6191a0278c352ba780fde08130c6af075f7c313d6a79a  English_TTS_1.5_5of5.smi.bin" \
+  | sha256sum -c -
+COPY macintalk/extract_english_tts.py /osp/
+RUN python3 /osp/extract_english_tts.py /osp/addon/synthDrivers/_outspoken \
+      /plaintalk/English_TTS_1.5_1of5.smi.bin /out/data/macintalk/outspoken \
+ && cp /osp/build/linux/osp_host /out/ \
+ && n=$(/out/osp_host --list /out/data | wc -l) && echo "macintalk voices: $n" && test "$n" -eq 32 \
+ && /out/osp_host --render --config /out/data --voice mtk3:Fred --text "MacinTalk build check." --output /tmp/f.wav \
+ && test "$(stat -c %s /tmp/f.wav)" -gt 20000
+
 # ---------- stage 2: runtime ----------
 FROM debian:bookworm
 
@@ -78,6 +114,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     SAPI4_APPDIR=/opt/sapi4/bin \
     DECTALK_BIN=/opt/dectalk/say \
+    MACINTALK_BIN=/opt/macintalk/osp_host \
+    MACINTALK_DATA=/opt/macintalk/data \
     PYTHONUNBUFFERED=1
 
 RUN dpkg --add-architecture i386 \
@@ -101,6 +139,11 @@ COPY --from=dectalk /out/ /opt/dectalk/
 # Hard gate: the runtime image must actually speak with DECtalk, not just contain it.
 RUN /opt/dectalk/say -fo /tmp/dt.wav -pre "[:nb]" -a "Runtime check." \
  && test "$(stat -c %s /tmp/dt.wav)" -gt 10000 && rm -f /tmp/dt.wav
+COPY --from=macintalk /out/ /opt/macintalk/
+# Hard gate: MacinTalk Pro (the engine with the most host services) must speak here too.
+RUN /opt/macintalk/osp_host --render --config /opt/macintalk/data --voice gala:Victoria \
+      --text "Runtime check." --output /tmp/mt.wav \
+ && test "$(stat -c %s /tmp/mt.wav)" -gt 20000 && rm -f /tmp/mt.wav
 COPY build_prefix.sh /opt/sapi4/
 RUN chmod +x /opt/sapi4/build_prefix.sh && /opt/sapi4/build_prefix.sh
 

@@ -1,7 +1,9 @@
 # sapi4-tts
 
 Microsoft SAPI 4.0 text-to-speech — Microsoft Sam, BonziBUDDY, and 27 other
-1998-era voices — plus the 9 classic DECtalk voices (Perfect Paul & co.) as a native Linux container with a REST API, an
+1998-era voices — plus the 9 classic DECtalk voices (Perfect Paul & co.), 32 Apple
+MacinTalk voices (Fred, Zarvox, Victoria & co.) and the Speak & Spell's TMS5100
+chip, as a native Linux container with a REST API, an
 OpenAI-compatible endpoint, Wyoming protocol for Home Assistant, and a web UI.
 
 No Windows machine is needed to build or run it.
@@ -51,6 +53,51 @@ e.g. `Perfect Paul (DECtalk)`.
   endpoints and **Wyoming/Home Assistant** all list them, including the
   `|pitch,speed` override.
 
+## MacinTalk voices (32)
+
+| Engine | Voices |
+|---|---|
+| MacinTalk 3 | Fred, Ralph, Kathy, Junior, Princess, Albert, Zarvox, Trinoids, Whisper, Bad News, Good News, Bahh, Bells, Boing, Bubbles, Cellos, Deranged, Hysterical, Pipe Organ |
+| MacinTalk Pro | Victoria, Bruce, Agnes |
+| MacinTalk 2 | Ben, Boris, Brenda, Mariel, Marvin, Mr. Hughes, Otis, RoboVox, Votron, Xero |
+
+Each is named `<Name> (<engine>)`, e.g. `Fred (MacinTalk 3)`.
+
+- Apple's own 68k engine code, run under the Musashi 68000 interpreter by
+  [outspoken-speech](https://github.com/tgeczy/outspoken-speech)'s native Linux
+  host (`osp_host`, MIT, pinned commit, built at image build time).
+- The engines and voices are **not in this repo**. The image build downloads
+  Apple's free *English Text-to-Speech 1.5* (PlainTalk 1.5, five `.smi.bin`
+  floppies) from the archive.org mirror of Apple's old Software Updates site,
+  checks their sha256, and carves the engines out with
+  `macintalk/extract_english_tts.py`, which reuses outspoken-speech's floppy
+  and InstaCompOne decoders and adds the MacinTalk Pro data fork (its 573 KB
+  lexicon).
+- **Pitch** and **speed** are 0–100, 50 = the voice as Apple shipped it. Numbers
+  are read as words. 22 kHz output.
+- The singing/novelty voices (Bells, Cellos, Pipe Organ, ...) are as hard to
+  understand as they were in 1994.
+- `ENABLE_MACINTALK=0` hides them.
+
+## Speak & Spell (TMS5100)
+
+`Speak & Spell (TMS5100)`. The TMS5100 could only play LPC frames TI had already
+encoded from a human voice, so arbitrary text goes through a source voice first:
+
+1. a source voice (default `Bruce (MacinTalk Pro)`, set `TMS5100_SOURCE_VOICE` to
+   any native voice name) speaks the text;
+2. `app/tms5100.py` analyses it into 25 ms LPC-10 frames quantised to the
+   TMS5100's own energy, pitch and reflection-coefficient ROM (MAME's
+   `T0280B_0281A` tables, 1979 Speak & Spell);
+3. a model of the chip's synthesiser (chirp/LFSR excitation, 8-step
+   interpolation, 10-stage integer lattice, 8-bit clipping; MAME's `tms5110`
+   arithmetic) plays the frames at 8 kHz.
+
+- **Pitch** is a percentage of the source voice's pitch (50–200, default 100).
+  **Speed** is 0–100 (default 40) and is handed to the source voice.
+- It is as intelligible as LPC-10 speech gets, which is to say a Speak & Spell.
+- `ENABLE_TMS5100=0` hides it.
+
 ## API
 
 ### Plain REST
@@ -73,7 +120,8 @@ curl -X POST http://host:5000/v1/audio/speech \
 ```
 Aliases: `bonzi`/`alloy` → BonziBUDDY preset, `sam`, `mary`, `mike`,
 `whisper`, `robot`, and `dectalk`/`paul`, `betty`, `harry`, `frank`, `dennis`,
-`kit`, `ursula`, `rita`, `wendy`. Any exact voice name also works. The OpenAI `speed`
+`kit`, `ursula`, `rita`, `wendy`, `fred`/`macintalk`, `ralph`, `zarvox`,
+`victoria`, `bruce`, `agnes`, and `speakandspell`/`tms5100`. Any exact voice name also works. The OpenAI `speed`
 multiplier is mapped onto SAPI4's words-per-minute range and clamped.
 
 ### tetyys.com compatibility
@@ -90,7 +138,8 @@ host `<docker-host-ip>`, port `10200`.
 Wyoming is **raw TCP**. Do not point it at a reverse proxy — Caddy/nginx
 vhosts are HTTP(S) only. Use the container host's IP directly.
 
-This creates a `tts.sapi4` entity exposing all 29 SAPI voices plus the 9 DECtalk voices. It appears anywhere
+This creates a `tts.sapi4` entity exposing all 29 SAPI voices plus the DECtalk,
+MacinTalk and Speak & Spell voices. It appears anywhere
 HA accepts a TTS engine: `tts.speak`, Assist pipelines, automations, scripts.
 
 ### 2. Speak something
@@ -221,6 +270,11 @@ environment:
 
 ## How it works
 
+0c. **MacinTalk stage** — builds `osp_host` from outspoken-speech, downloads and
+   sha256-checks the PlainTalk 1.5 floppies, extracts the engines, and fails
+   unless all 32 voices list and Fred renders audio. The runtime stage checks
+   MacinTalk Pro (Victoria) renders too.
+
 0. **DECtalk stage** — compiles the DECtalk source with autotools and keeps
    only `say`, `libtts*.so`, the US dictionary and `DECtalk.conf` (~2.5 MB).
    Needs `pkg-config` at build time or `./configure` dies on an unexpanded
@@ -266,6 +320,8 @@ entrypoint.sh        Xvfb -> resident wineserver -> Wyoming + FastAPI
 docker-compose.yml   standalone deploy
 app/server.py        FastAPI: web UI, REST, OpenAI-compatible
 app/wyoming_server.py  Wyoming protocol (HA TTS provider)
+app/tms5100.py       TMS5100 LPC encoder + chip model (Speak & Spell)
+macintalk/           extractor for Apple's English TTS 1.5 floppies
 src/                 TETYYS's C++ SAPI4 shims (MIT) — cross-compiled at build
 engines/             vendored 1998 installers (proprietary abandonware)
   SAPI4SDK.exe         SDK; speech.h is extracted from it
@@ -278,5 +334,10 @@ engines/             vendored 1998 installers (proprietary abandonware)
 
 `sapi4.cpp`, `sapi4.hpp`, `sapi4out.cpp`, `sapi4limits.cpp` are TETYYS's, MIT
 (see LICENSE). DECtalk is fetched from github.com/dectalk/dectalk at build time
-and is not part of this repo; see that project for its status. The bundled Microsoft and Lernout & Hauspie binaries are
+and is not part of this repo; see that project for its status. outspoken-speech is
+MIT and fetched at build time. The MacinTalk engines and voices are Apple's; they
+are downloaded at image build time and are not part of this repo (Apple's notice
+on that download says it may not be redistributed, so keep images that contain
+them private). The TMS5100 tables in `app/tms5100.py` come from MAME
+(BSD-3-Clause). The bundled Microsoft and Lernout & Hauspie binaries are
 proprietary abandonware, redistributed here for personal archival use.

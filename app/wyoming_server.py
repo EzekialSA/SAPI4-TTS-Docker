@@ -25,6 +25,9 @@ import server as sapi  # reuse the synth/voice layer
 _LOG = logging.getLogger("wyoming_sapi4")
 ATTRIB = Attribution(name="Microsoft SAPI 4 / L&H TruVoice", url="https://tetyys.com/SAPI4/")
 DT_ATTRIB = Attribution(name="DECtalk", url="https://github.com/dectalk/dectalk")
+MT_ATTRIB = Attribution(name="Apple MacinTalk via outspoken-speech",
+                        url="https://github.com/tgeczy/outspoken-speech")
+TMS_ATTRIB = Attribution(name="TI TMS5100 model (MAME tables)", url="https://github.com/mamedev/mame")
 
 
 def build_info() -> Info:
@@ -54,11 +57,21 @@ def build_info() -> Info:
                 languages=["en-US"],
             )
         )
+    for name in sapi.macintalk_voice_names():
+        voices.append(TtsVoice(name=name, description=f"{name} (pitch/speed 0-100)",
+                               attribution=MT_ATTRIB, installed=True, version=None,
+                               languages=["en-US"]))
+    if sapi.is_tms(sapi.TMS_VOICE):
+        voices.append(TtsVoice(name=sapi.TMS_VOICE,
+                               description=f"Speak & Spell chip, re-encoding {sapi.tms_source()}",
+                               attribution=TMS_ATTRIB, installed=True, version=None,
+                               languages=["en-US"]))
     return Info(
         tts=[
             TtsProgram(
                 name="sapi4",
-                description="Microsoft SAPI 4.0 TTS (TruVoice) under Wine, plus DECtalk",
+                description="Microsoft SAPI 4.0 TTS (TruVoice) under Wine, plus DECtalk, "
+                            "MacinTalk and the Speak & Spell TMS5100",
                 attribution=ATTRIB,
                 installed=True,
                 version="1.0.0",
@@ -154,7 +167,8 @@ async def main() -> None:
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO)
 
     sapi.VOICES = await asyncio.to_thread(sapi.load_voices)
-    _LOG.info("loaded %d voices", len(sapi.VOICES))
+    sapi.MACINTALK_VOICES = await asyncio.to_thread(sapi.load_macintalk)
+    _LOG.info("loaded %d voices, %d MacinTalk", len(sapi.VOICES), len(sapi.MACINTALK_VOICES))
     if not sapi.VOICES:
         _LOG.error("no voices available — check the WINEPREFIX")
 
